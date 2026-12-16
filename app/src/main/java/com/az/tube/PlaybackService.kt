@@ -48,6 +48,22 @@ class PlaybackService : MediaSessionService() {
     private var waitingForNetwork = false
     private var netRetries = 0
 
+    // ----- "Xem tiếp": where each video was left (only while watch history is on) -----
+    /** The video playing and the last position seen for it, refreshed every second. */
+    private var trackedId: String? = null
+    private var trackedPos = 0L
+    private var trackedDuration = C.TIME_UNSET
+    private var ticks = 0
+
+    private val positionTick = object : Runnable {
+        override fun run() {
+            trackPosition()
+            // Written to storage every 5 s, so a crash or a killed app loses at most a few seconds.
+            if (++ticks % 5 == 0) saveTracked()
+            main.postDelayed(this, 1_000)
+        }
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             main.postDelayed({ resumeAfterNetwork() }, 2_000)
@@ -82,6 +98,7 @@ class PlaybackService : MediaSessionService() {
             .setSeekForwardIncrementMs(10_000)
             .build()
         player.addListener(PlayerListener(player))
+        main.post(positionTick)
 
         // Handler, not mainExecutor: that one needs Android 9 and crashed on Android 8.
         StreamResolver.onResolved = { main.post { maybeAppendRelated() } }
@@ -102,6 +119,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swiping the app away keeps the music going; stop only if nothing is playing.
+        trackPosition()
+        saveTracked()
         val p = session?.player
         if (p == null || !p.playWhenReady || p.mediaItemCount == 0) {
             stopSelf()
@@ -109,6 +128,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        trackPosition()
+        saveTracked()
         StreamResolver.onResolved = null
         runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
         runCatching { unregisterReceiver(screenOff) }
@@ -119,6 +140,31 @@ class PlaybackService : MediaSessionService() {
         }
         session = null
         super.onDestroy()
+    }
+
+    private fun trackPosition() {
+        val p = session?.player ?: return
+        val id = p.currentMediaItem?.mediaId ?: return
+        // Only while really playing the tracked video: not while it is still loading (position 0).
+        if (id != trackedId || p.playbackState != Player.STATE_READY) return
+        trackedPos = p.currentPosition
+        if (p.duration != C.TIME_UNSET) trackedDuration = p.duration
+    }
+
+    private fun saveTracked() {
+        val id = trackedId ?: return
+        saveResume(id, trackedPos, trackedDuration)
+    }
+
+    /**
+     * Remembers where [id] was left. Barely started, almost finished (last 20 s) or very short videos
+     * are forgotten instead, so they start from the beginning next time.
+     */
+    private fun saveResume(id: String, pos: Long, duration: Long) {
+        if (!Store.watchHistoryOn) return
+        val known = duration != C.TIME_UNSET && duration > 0
+        val keep = pos >= 10_000 && !(known && (duration < 60_000 || pos > duration - 20_000))
+        Store.saveResumePosition(id, if (keep) pos else 0L)
     }
 
     /** With autoplay on: when the last video in the queue plays, add a video from the same channel. */
@@ -175,11 +221,45 @@ class PlaybackService : MediaSessionService() {
 
     private inner class PlayerListener(private val player: Player) : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            mediaItem?.mediaId?.let { played.add(it) }
+            // Save the video we're leaving: finished if it moved on by itself, else where it was.
+            trackedId?.let { prev ->
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    saveResume(prev, 0L, trackedDuration)
+                } else {
+                    saveResume(prev, trackedPos, trackedDuration)
+                }
+            }
+            val id = mediaItem?.mediaId
+            // Open a video watched before where it was left.
+            val resume = if (id != null && Store.watchHistoryOn && reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                Store.resumePosition(id)
+            } else {
+                0L
+            }
+            if (resume > 0) player.seekTo(resume)
+            trackedId = id
+            trackedPos = resume
+            trackedDuration = C.TIME_UNSET
+            ticks = 0
+
+            id?.let { played.add(it) }
             maybeAppendRelated()
         }
 
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            // Paused (or stopped): save right away.
+            if (!isPlaying) {
+                trackPosition()
+                saveTracked()
+            }
+        }
+
         override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_ENDED) {
+                // The last video in the queue finished: next time it starts from the beginning.
+                trackedId?.let { saveResume(it, 0L, trackedDuration) }
+                trackedPos = 0L
+            }
             if (state == Player.STATE_READY) {
                 // Playing fine again: give this video its retries back.
                 player.currentMediaItem?.mediaId?.let { retries.remove(it) }

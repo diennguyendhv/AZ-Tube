@@ -330,6 +330,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearHistory() {
         watchHistory = emptyList()
         Store.watchHistory = emptyList()
+        Store.clearResumePositions()
     }
 
     // ---------- Watch page ----------

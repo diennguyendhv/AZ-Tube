@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Settings, subscriptions and (only when turned on) history, saved on the phone.
@@ -75,6 +76,29 @@ object Store {
     var watchHistory: List<VideoItem>
         get() = readArray("watch_history") { VideoItem.fromJson(it) }
         set(v) = writeArray("watch_history", v.take(200).map { it.toJson() })
+
+    // ----- Resume positions (only kept while watch history is on) -----
+    private const val RESUME_KEY = "resume_positions"
+    private const val RESUME_MAX = 300
+
+    /** Where each video was left, in ms; 0 when there's nothing to resume. */
+    fun resumePosition(url: String): Long = try {
+        JSONObject(sp.getString(RESUME_KEY, "{}")!!).optLong(url, 0L)
+    } catch (_: Exception) {
+        0L
+    }
+
+    /** Saves where [url] was left. A position of 0 or less forgets it (watched to the end, or barely started). */
+    fun saveResumePosition(url: String, positionMs: Long) {
+        val obj = try { JSONObject(sp.getString(RESUME_KEY, "{}")!!) } catch (_: Exception) { JSONObject() }
+        // Re-insert so the newest entry is last; the oldest are dropped when there are too many.
+        obj.remove(url)
+        if (positionMs > 0) obj.put(url, positionMs)
+        while (obj.length() > RESUME_MAX) obj.remove(obj.keys().next())
+        sp.edit { putString(RESUME_KEY, obj.toString()) }
+    }
+
+    fun clearResumePositions() = sp.edit { remove(RESUME_KEY) }
 
     private fun <T> readArray(key: String, parse: (org.json.JSONObject) -> T): List<T> = try {
         val arr = JSONArray(sp.getString(key, "[]"))
